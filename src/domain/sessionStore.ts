@@ -170,6 +170,37 @@ export class SessionStore {
     return record;
   }
 
+  resumeGuestSocket(
+    sessionId: string,
+    guestToken: string,
+    newClientId: string,
+  ): SessionRecord {
+    const record = this.getById(sessionId);
+    if (record.status === 'closed') {
+      throw new AppError('Sessao ja foi encerrada.', 409, 'SESSION_CLOSED');
+    }
+    if (
+      !record.approvedGuest?.guestToken ||
+      !constantTimeEquals(record.approvedGuest.guestToken, guestToken)
+    ) {
+      throw new AppError('Token do convidado invalido.', 403, 'INVALID_GUEST_TOKEN');
+    }
+    record.approvedGuest.clientId = newClientId;
+    return record;
+  }
+
+  findApprovedGuestSession(clientId: string): SessionRecord | null {
+    for (const record of this.sessions.values()) {
+      if (
+        record.status !== 'closed' &&
+        record.approvedGuest?.clientId === clientId
+      ) {
+        return record;
+      }
+    }
+    return null;
+  }
+
   requestGuestJoin(
     inviteCode: string,
     guestClientId: string,

@@ -32,6 +32,15 @@ export const wsGuestJoinRequestSchema = z.object({
   guestName: z.string().trim().min(1).max(40),
 });
 
+export const wsGuestResumeSchema = z.object({
+  sessionId: z.string().trim().min(1),
+  guestToken: z.string().trim().min(16),
+});
+
+export const wsGuestLeaveSchema = z.object({
+  sessionId: z.string().trim().min(1),
+});
+
 export const wsHostDecisionSchema = z.object({
   sessionId: z.string().trim().min(1),
   hostToken: z.string().trim().min(16),
@@ -44,4 +53,13 @@ export const wsWebRtcSignalSchema = z.object({
   sessionId: z.string().trim().min(1),
   signalType: z.enum(['offer', 'answer', 'ice-candidate']),
   payload: z.unknown(),
+});
+
+export const wsIceServersRequestSchema = z.object({
+  sessionId: z.string().trim().min(1),
+});
+
+export const wsTurnUsageSchema = z.object({
+  sessionId: z.string().trim().min(1),
+  deltaBytes: z.number().nonnegative().finite(),
 });

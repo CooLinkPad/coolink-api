@@ -5,16 +5,27 @@ import {
   type SocketClient,
 } from '@raymondfox/ts-toolbox/socket/node';
 import { sessionStore, type SessionRecord } from '../domain/sessionStore';
+import { turnQuotaService } from '../domain/turnQuotaService';
 import {
   wsGuestJoinRequestSchema,
+  wsGuestLeaveSchema,
+  wsGuestResumeSchema,
   wsHostDecisionSchema,
   wsHostRegisterSchema,
+  wsIceServersRequestSchema,
+  wsTurnUsageSchema,
   wsWebRtcSignalSchema,
 } from '../protocol/signalingSchemas';
+
+const GUEST_DISCONNECT_GRACE_MS = 12_000;
 
 export class SignalingGateway {
   private server: NodeSocketServer | null = null;
   private logger: Logger | null = null;
+  private readonly guestDisconnectTimers = new Map<
+    string,
+    ReturnType<typeof setTimeout>
+  >();
 
   attach(httpServer: http.Server, wsPath: string, logger: Logger): void {
     this.logger = logger;
@@ -42,6 +53,15 @@ export class SignalingGateway {
           error: error.message,
         });
       },
+    });
+
+    // Browser WebSocket API answers protocol-level PING frames transparently
+    // without emitting JS `message` events. Send a lightweight application-level
+    // heartbeat so BrowserSocketClient resets its inactivity timer during WebRTC gameplay.
+    socketServer.onLifecycle('heartbeat', () => {
+      socketServer.broadcastEvent('system:heartbeat', {
+        ts: Date.now(),
+      });
     });
 
     socketServer.handle('ping', async () => ({
@@ -122,6 +142,46 @@ export class SignalingGateway {
       };
     });
 
+    socketServer.handle('guest:resume', async (client, rawData) => {
+      const dto = wsGuestResumeSchema.parse(rawData);
+      const session = sessionStore.resumeGuestSocket(
+        dto.sessionId,
+        dto.guestToken,
+        client.id,
+      );
+      this.clearGuestDisconnectTimer(session.sessionId);
+
+      const room = this.roomName(session.sessionId);
+      socketServer.join(client, room);
+      client.metadata['role'] = 'guest';
+      client.metadata['sessionId'] = session.sessionId;
+
+      this.logger?.success('Convidado reconectado na sala', {
+        sessionId: session.sessionId,
+        clientId: client.id,
+      });
+
+      const publicSession = sessionStore.toPublicView(session);
+      socketServer
+        .to(room)
+        .sendEvent('session:updated', { session: publicSession }, client);
+
+      return {
+        ok: true,
+        clientId: client.id,
+        session: publicSession,
+      };
+    });
+
+    socketServer.on('guest:leave', (client, rawData) => {
+      const parsed = wsGuestLeaveSchema.safeParse(rawData);
+      if (!parsed.success) {
+        return;
+      }
+      this.clearGuestDisconnectTimer(parsed.data.sessionId);
+      this.finalizeDisconnect(client.id);
+    });
+
     socketServer.handle('host:decide-guest', async (_client, rawData) => {
       const dto = wsHostDecisionSchema.parse(rawData);
       const result = sessionStore.decideGuest(dto);
@@ -166,6 +226,59 @@ export class SignalingGateway {
         this.logger?.warn('Falha ao repassar sinalizacao WebRTC', {
           clientId: client.id,
           error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    });
+
+    socketServer.handle('webrtc:get-ice-servers', async (client, rawData) => {
+      const dto = wsIceServersRequestSchema.parse(rawData);
+      // Only authenticated Host or approved Guest of an active session may receive TURN credentials
+      sessionStore.getAuthorizedPeer(dto.sessionId, client.id);
+      return turnQuotaService.getIceServersForSession(dto.sessionId);
+    });
+
+    socketServer.on('webrtc:turn-usage', (client, rawData) => {
+      const parsed = wsTurnUsageSchema.safeParse(rawData);
+      if (!parsed.success) {
+        return;
+      }
+
+      try {
+        sessionStore.getAuthorizedPeer(parsed.data.sessionId, client.id);
+      } catch {
+        return;
+      }
+
+      const result = turnQuotaService.recordRelayUsage(parsed.data.deltaBytes);
+      const room = this.roomName(parsed.data.sessionId);
+
+      socketServer.to(room).sendEvent('turn:quota-updated', {
+        quota: result.quota,
+      });
+
+      if (result.justCrossedWarning) {
+        this.logger?.warn(
+          'Uso mensal do TURN ultrapassou 80% do limite de seguranca configurado',
+          {
+            month: result.quota.month,
+            usedGb: result.quota.usedGb,
+            limitGb: result.quota.limitGb,
+          },
+        );
+      }
+
+      if (result.exceeded) {
+        this.logger?.error(
+          'LIMITE DE SEGURANCA MENSAL DO TURN ATINGIDO — encerrando relay para proteger sua fatura',
+          {
+            month: result.quota.month,
+            usedGb: result.quota.usedGb,
+            limitGb: result.quota.limitGb,
+          },
+        );
+        socketServer.to(room).sendEvent('turn:quota-exceeded', {
+          quota: result.quota,
+          reason: `Limite mensal de seguranca do TURN (${result.quota.limitGb} GB) atingido. Relay bloqueado automaticamente para evitar cobrancas na Cloudflare.`,
         });
       }
     });
@@ -221,6 +334,8 @@ export class SignalingGateway {
   }
 
   notifySessionClosed(sessionId: string, affectedClientIds: string[]): void {
+    this.clearGuestDisconnectTimer(sessionId);
+    turnQuotaService.invalidateSessionCache(sessionId);
     if (!this.server) {
       return;
     }
@@ -248,15 +363,59 @@ export class SignalingGateway {
   }
 
   stop(): void {
+    for (const timer of this.guestDisconnectTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.guestDisconnectTimers.clear();
     this.server?.stop();
     this.server = null;
+  }
+
+  private clearGuestDisconnectTimer(sessionId: string): void {
+    const existing = this.guestDisconnectTimers.get(sessionId);
+    if (existing) {
+      clearTimeout(existing);
+      this.guestDisconnectTimers.delete(sessionId);
+    }
   }
 
   private handleDisconnect(client: SocketClient): void {
     if (!this.server) {
       return;
     }
-    const impacts = sessionStore.handleClientDisconnect(client.id);
+
+    const approvedSession = sessionStore.findApprovedGuestSession(client.id);
+    if (approvedSession) {
+      const sessionId = approvedSession.sessionId;
+      const disconnectedClientId = client.id;
+      this.clearGuestDisconnectTimer(sessionId);
+
+      this.logger?.warn(
+        'Convidado perdeu sinalizacao WebSocket; aguardando reconexao antes de encerrar',
+        {
+          sessionId,
+          clientId: disconnectedClientId,
+          graceMs: GUEST_DISCONNECT_GRACE_MS,
+        },
+      );
+
+      const timer = setTimeout(() => {
+        this.guestDisconnectTimers.delete(sessionId);
+        this.finalizeDisconnect(disconnectedClientId);
+      }, GUEST_DISCONNECT_GRACE_MS);
+
+      this.guestDisconnectTimers.set(sessionId, timer);
+      return;
+    }
+
+    this.finalizeDisconnect(client.id);
+  }
+
+  private finalizeDisconnect(clientId: string): void {
+    if (!this.server) {
+      return;
+    }
+    const impacts = sessionStore.handleClientDisconnect(clientId);
     for (const impact of impacts) {
       const publicSession = sessionStore.toPublicView(impact.session);
       if (impact.peerClientId) {

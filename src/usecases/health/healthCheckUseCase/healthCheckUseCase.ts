@@ -1,4 +1,5 @@
 import { sessionStore } from '../../../domain/sessionStore';
+import { turnQuotaService } from '../../../domain/turnQuotaService';
 import { signalingGateway } from '../../../signaling/signalingGateway';
 
 export default class HealthCheckUseCase {
@@ -9,6 +10,7 @@ export default class HealthCheckUseCase {
       wsPath,
       activeConnections: signalingGateway.getActiveConnectionsCount(),
       activeSessions: sessionStore.countActiveSessions(),
+      turnQuota: turnQuotaService.getStatus(),
       timestamp: Date.now(),
     };
   }

@@ -46,7 +46,34 @@ const envSchema = z.object({
     .trim()
     .optional()
     .default('../coolink-web/dist/coolink-web/browser'),
+  CLOUDFLARE_TURN_TOKEN_ID: z.string().trim().optional().default(''),
+  CLOUDFLARE_TURN_SERVER_TOKEN: z.string().trim().optional().default(''),
+  TURN_ENABLED: z
+    .string()
+    .trim()
+    .optional()
+    .default('true')
+    .transform((v) => !['false', '0', 'no', 'off'].includes(v.toLowerCase())),
+  TURN_MONTHLY_LIMIT_GB: z.coerce.number().min(1).max(950).default(800),
+  TURN_CREDENTIAL_TTL_SECONDS: z.coerce
+    .number()
+    .int()
+    .min(300)
+    .max(86400)
+    .default(14400),
+  TURN_MAX_ISSUES_PER_DAY: z.coerce.number().int().min(1).max(500).default(30),
+  TURN_USAGE_FILE: z.string().trim().optional().default('./data/turn-usage.json'),
 });
+
+export interface TurnConfig {
+  enabled: boolean;
+  tokenId: string | null;
+  serverToken: string | null;
+  monthlyLimitGb: number;
+  credentialTtlSeconds: number;
+  maxIssuesPerDay: number;
+  usageFilePath: string;
+}
 
 export interface ApiConfig {
   host: string;
@@ -54,6 +81,7 @@ export interface ApiConfig {
   wsPath: string;
   corsOrigins: string[];
   staticWebDir: string | null;
+  turn: TurnConfig;
 }
 
 export function loadConfig(env?: NodeJS.ProcessEnv): ApiConfig {
@@ -74,5 +102,14 @@ export function loadConfig(env?: NodeJS.ProcessEnv): ApiConfig {
     staticWebDir: parsed.STATIC_WEB_DIR
       ? path.resolve(process.cwd(), parsed.STATIC_WEB_DIR)
       : null,
+    turn: {
+      enabled: parsed.TURN_ENABLED,
+      tokenId: parsed.CLOUDFLARE_TURN_TOKEN_ID || null,
+      serverToken: parsed.CLOUDFLARE_TURN_SERVER_TOKEN || null,
+      monthlyLimitGb: parsed.TURN_MONTHLY_LIMIT_GB,
+      credentialTtlSeconds: parsed.TURN_CREDENTIAL_TTL_SECONDS,
+      maxIssuesPerDay: parsed.TURN_MAX_ISSUES_PER_DAY,
+      usageFilePath: path.resolve(process.cwd(), parsed.TURN_USAGE_FILE),
+    },
   };
 }

@@ -10,7 +10,7 @@
     "dev": "tsx watch src/index.ts",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --test dist/domain/sessionStore.test.js",
+    "test": "npm run build && node --test dist/domain/sessionStore.test.js dist/domain/turnQuotaService.test.js",
     "start": "node dist/index.js"
   },
   "dependencies": {
