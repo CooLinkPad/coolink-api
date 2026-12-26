@@ -13,18 +13,31 @@ export function createApp(config: ApiConfig, httpLogger?: Logger) {
   app.locals["wsPath"] = config.wsPath;
 
   app.use(express.json({ limit: "64kb" }));
-  app.use(
+
+  // Apply strict CORS only to /api routes, automatically allowing same-origin requests
+  // (e.g. Cloudflare Tunnel *.trycloudflare.com, Tailscale Serve *.ts.net, or LAN IP)
+  app.use("/api", (req, res, next) => {
+    const rawHost =
+      (req.headers["x-forwarded-host"] as string | undefined) ?? req.headers.host;
+    const requestHost = rawHost?.split(",")[0]?.trim().toLowerCase();
+
     cors({
       origin: (origin, callback) => {
         if (!origin || config.corsOrigins.includes(origin)) {
           callback(null, true);
           return;
         }
+        try {
+          if (requestHost && new URL(origin).host.toLowerCase() === requestHost) {
+            callback(null, true);
+            return;
+          }
+        } catch {}
         callback(new Error(`Origin not allowed: ${origin}`));
       },
       credentials: true,
-    }),
-  );
+    })(req, res, next);
+  });
 
   app.use("/api", routes);
 
